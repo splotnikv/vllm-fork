@@ -111,11 +111,34 @@ class OpenCVVideoBackend(VideoLoader):
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
         import cv2
+        import os
 
-        backend = cls().get_cv2_video_api()
-        cap = cv2.VideoCapture(BytesIO(data), backend, [])
+        temp_file = None
+        video_stream = None  # prevent BytesIO from being GC'd before cap.release()
+
+        if not (kwargs.get('cv2_backend') == 'FFMPEG' and kwargs.get('hw_acceleration') == 'VAAPI'):
+            backend = cls().get_cv2_video_api()
+            video_stream = BytesIO(data)
+            cap = cv2.VideoCapture(video_stream, backend, [])
+
+        else:
+            import tempfile
+            import cv2.videoio_registry as vr
+
+            backend = cv2.CAP_FFMPEG
+            cap_params = []
+            cap_params.extend([cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_VAAPI])
+            
+            temp_file = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False, dir='/dev/shm')
+            temp_file.write(data)
+            temp_file.flush()
+            temp_file.close()
+            video_source = temp_file.name
+            cap = cv2.VideoCapture(video_source, backend, cap_params)
+            print(f"OpenCVVideoBackend, HW acceleration in use: {cap.get(cv2.CAP_PROP_HW_ACCELERATION)}")
+
         if not cap.isOpened():
-            raise ValueError("Could not open video stream")
+            raise ValueError("Could not open video stream")    
 
         total_frames_num = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         original_fps = cap.get(cv2.CAP_PROP_FPS)
@@ -155,6 +178,10 @@ class OpenCVVideoBackend(VideoLoader):
                 if ret:
                     frames[i] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     i += 1
+
+        cap.release()
+        if temp_file:
+            os.unlink(temp_file.name)
 
         assert i == num_frames, (f"Expected reading {num_frames} frames, "
                                  f"but only loaded {i} frames from video.")
@@ -264,7 +291,7 @@ class VideoMediaIO(MediaIO[npt.NDArray]):
         self.kwargs = kwargs
         video_loader_backend = envs.VLLM_VIDEO_LOADER_BACKEND
         self.video_loader = VIDEO_LOADER_REGISTRY.load(video_loader_backend)
-
+        
     def load_bytes(self, data: bytes) -> tuple[npt.NDArray, dict[str, Any]]:
         return self.video_loader.load_bytes(data,
                                             num_frames=self.num_frames,
